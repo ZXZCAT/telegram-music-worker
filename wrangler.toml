@@ -1,0 +1,30 @@
+name = "telegram-music-worker"
+main = "src/index.ts"
+compatibility_date = "2026-12-25"
+
+# 禁用 workers.dev 预览，保持自定义域名路由不被破坏
+workers_dev = false
+
+routes = [
+  { pattern = "<YOUR_DOMAIN>", custom_domain = true }
+]
+
+[vars]
+# 非敏感配置放这里；敏感密钥使用 `wrangler secret put` 配置：
+#   wrangler secret put AUTH_SECRET
+#   wrangler secret put TELEGRAM_BOT_TOKEN
+#   wrangler secret put TELEGRAM_CHAT_ID
+# 可选：
+# MF_APP_VERSION       = ">0.1.0-alpha.0"
+# TELEGRAM_API_SERVER  = "https://api.telegram.org"
+
+[[kv_namespaces]]
+binding = "MUSIC_KV"
+id =  <YOUR_PREVIEW_KV_ID>
+# preview_id = "REPLACE_WITH_YOUR_PREVIEW_KV_ID"
+
+# 把插件源码当作纯文本注入（不会当作 JS 模块打包）
+[[rules]]
+type = "Text"
+globs = ["**/*.txt"]
+fallthrough = true

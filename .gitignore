@@ -1,0 +1,27 @@
+# dependencies
+node_modules/
+
+# wrangler
+.wrangler/
+.dev.vars
+
+# env
+.env
+.env.*
+
+# logs
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# build / editor
+dist/
+*.local
+
+# tool runtime / agent cache
+.github/modernize/.runtime/
+**/.runtime/
+
+# OS
+.DS_Store
+Thumbs.db

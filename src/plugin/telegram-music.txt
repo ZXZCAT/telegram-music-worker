@@ -1,0 +1,60 @@
+"use strict";
+
+const WORKER_BASE_URL = "{{WORKER_ORIGIN}}";
+
+// MusicFree 插件环境：axios 通过 require 注入
+const axiosModule = require("axios");
+const axios = axiosModule.default || axiosModule;
+
+module.exports = {
+  platform: "TelegramMusic",
+  appVersion: "{{MF_APP_VERSION}}",
+  version: "1.0.0",
+  author: "TelegramMusic",
+  cacheControl: "no-cache",
+  srcUrl: "{{WORKER_ORIGIN}}/plugin.js",
+  primaryKey: "id",
+  supportedSearchType: ["music"],
+
+  async search(keyword, page, type) {
+    if (type && type !== "music") {
+      return { isEnd: true, data: [] };
+    }
+
+    const resp = await axios.get(WORKER_BASE_URL + "/search", {
+      params: {
+        keyword,
+        page: page || 1,
+      },
+    });
+
+    const json = resp.data || {};
+    const data = (json.data || []).map((item) => ({
+      id: String(item.id),
+      platform: "TelegramMusic",
+      title: item.title || item.name || "",
+      artist: item.artist || "Unknown",
+      album: item.album || "",
+      duration: Number(item.duration) || 0,
+      artwork: "",
+    }));
+
+    return {
+      isEnd: json.isEnd !== undefined ? json.isEnd : true,
+      data,
+    };
+  },
+
+  async getMediaSource(musicItem, quality) {
+    return {
+      url:
+        WORKER_BASE_URL +
+        "/play?id=" +
+        encodeURIComponent(musicItem.id),
+    };
+  },
+
+  async getLyric() {
+    return { rawLyric: "" };
+  },
+};

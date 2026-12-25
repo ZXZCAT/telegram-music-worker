@@ -1,0 +1,329 @@
+"use strict";
+
+const WORKER_BASE_URL = "{{WORKER_ORIGIN}}";
+
+// MusicFree 1.0+ 插件环境通过 require 注入 axios
+const axiosModule = require("axios");
+const axios = axiosModule.default || axiosModule;
+
+const UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+  "(KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36";
+
+function normStr(s) {
+  return String(s || "")
+    .toLowerCase()
+    .replace(/[\s\-_/·•.,，。!！?？:：'"“”‘’()（）\[\]【】]/g, "");
+}
+
+function cleanTitle(title) {
+  return String(title || "")
+    .replace(/\[\w+\]/g, "")
+    .replace(/[（(【\[].*?[）)】\]]/g, "")
+    .replace(/\b(?:feat\.?|ft\.?|featuring)\b.*$/i, "")
+    .trim();
+}
+
+function buildTitleCandidates(title) {
+  const raw = String(title || "").trim();
+  const list = [];
+  const add = (s) => {
+    const v = String(s || "").trim();
+    if (v && !list.includes(v)) list.push(v);
+  };
+
+  const m = raw.match(/^(.+?)\s*[-–—]\s*(.+)$/);
+  if (m) {
+    add(m[2]);
+    add(m[1]);
+  }
+  add(cleanTitle(raw) || raw);
+  return list.slice(0, 3);
+}
+
+function getRealArtist(artist, title) {
+  const a = String(artist || "").trim();
+  if (!a) return "";
+  if (a.toLowerCase() === "unknown") return "";
+  if (/^\d+$/.test(a)) return "";
+  if (normStr(a) === normStr(title)) return "";
+  return a;
+}
+
+function parseKeyword(keyword) {
+  const raw = String(keyword || "").trim();
+  const m = raw.match(/^(.+?)\s*[-–—]\s*(.+)$/);
+  if (m) {
+    return { artist: m[1].trim(), title: m[2].trim() };
+  }
+  return { artist: "", title: raw };
+}
+
+async function searchNetEaseSongs(keyword) {
+  const res = await axios.get("https://music.163.com/api/search/get", {
+    params: { s: keyword, type: 1, limit: 5, offset: 0 },
+    headers: {
+      Referer: "https://music.163.com/",
+      "User-Agent": UA,
+    },
+    timeout: 5000,
+  });
+  const data = res.data || {};
+  return (data.result && data.result.songs) || [];
+}
+
+async function queryNetEase(musicItem) {
+  // 如果已经有网易云 ID，直接查歌词
+  if (musicItem._neId) {
+    try {
+      const lyricRes = await axios.get("https://music.163.com/api/song/lyric", {
+        params: { id: musicItem._neId, lv: 1, kv: 1, tv: -1 },
+        headers: {
+          Referer: "https://music.163.com/",
+          "User-Agent": UA,
+        },
+        timeout: 5000,
+      });
+      const data = lyricRes.data || {};
+      const rawLrc = (data.lrc && data.lrc.lyric) || "";
+      const translatedLrc = (data.tlyric && data.tlyric.lyric) || "";
+      if (rawLrc) return { rawLrc, translatedLrc };
+    } catch (e) {}
+  }
+
+  const candidates = buildTitleCandidates(musicItem.title);
+  const artist = getRealArtist(musicItem.artist, musicItem.title);
+
+  for (const track of candidates.slice(0, 2)) {
+    const keyword = [track, artist].filter(Boolean).join(" ");
+    if (!keyword) continue;
+
+    let songs;
+    try {
+      songs = await searchNetEaseSongs(keyword);
+    } catch (e) {
+      continue;
+    }
+    if (!songs.length) continue;
+
+    const want = normStr(track);
+    const scored = songs.map((s) => {
+      let score = 0;
+      const n = normStr(s.name);
+      if (n === want) score += 100;
+      else if (n.includes(want) || want.includes(n)) score += 50;
+
+      if (artist) {
+        const artistsText = (s.artists || []).map((a) => a.name).join(",");
+        if (normStr(artistsText).includes(normStr(artist))) score += 60;
+      }
+      if (musicItem.duration > 0 && s.duration > 0) {
+        const diff = Math.abs(s.duration / 1000 - Number(musicItem.duration));
+        if (diff <= 5) score += 40;
+        else if (diff <= 15) score += 15;
+      }
+      return { s, score };
+    });
+    scored.sort((a, b) => b.score - a.score);
+    const best = scored[0];
+    if (!best || best.score < 50) continue;
+
+    try {
+      const lyricRes = await axios.get("https://music.163.com/api/song/lyric", {
+        params: { id: best.s.id, lv: 1, kv: 1, tv: -1 },
+        headers: {
+          Referer: "https://music.163.com/",
+          "User-Agent": UA,
+        },
+        timeout: 5000,
+      });
+      const data = lyricRes.data || {};
+      const rawLrc = (data.lrc && data.lrc.lyric) || "";
+      const translatedLrc = (data.tlyric && data.tlyric.lyric) || "";
+      if (rawLrc) return { rawLrc, translatedLrc };
+    } catch (e) {}
+  }
+  return null;
+}
+
+async function queryLrcLib(musicItem) {
+  const candidates = buildTitleCandidates(musicItem.title);
+  const artist = getRealArtist(musicItem.artist, musicItem.title);
+
+  for (const track of candidates.slice(0, 2)) {
+    const artistAttempts = artist ? [artist, ""] : [""];
+    for (const withArtist of artistAttempts) {
+      const params = { track_name: track };
+      if (withArtist) params.artist_name = withArtist;
+
+      let list;
+      try {
+        const res = await axios.get("https://lrclib.net/api/search", {
+          params,
+          headers: {
+            "User-Agent": "TelegramMusic/1.0 (<YOUR_DOMAIN>)",
+          },
+          timeout: 5000,
+        });
+        list = res.data;
+      } catch (e) {
+        continue;
+      }
+
+      if (!Array.isArray(list) || !list.length) continue;
+
+      const want = normStr(track);
+      const scored = list.map((x) => {
+        let score = 0;
+        const n = normStr(x.trackName);
+        if (n === want) score += 100;
+        else if (n.includes(want) || want.includes(n)) score += 50;
+
+        if (withArtist && normStr(x.artistName).includes(normStr(withArtist))) {
+          score += 80;
+        }
+        if (musicItem.duration > 0 && x.duration > 0) {
+          const diff = Math.abs(x.duration - Number(musicItem.duration));
+          if (diff <= 3) score += 60;
+          else if (diff <= 10) score += 30;
+        }
+        if (x.syncedLyrics) score += 20;
+        if (x.plainLyrics) score += 5;
+        return { x, score };
+      });
+      scored.sort((a, b) => b.score - a.score);
+      const best = scored[0] && scored[0].x;
+      if (!best) continue;
+
+      const rawLrc = best.syncedLyrics || best.plainLyrics || "";
+      if (rawLrc) return { rawLrc };
+    }
+  }
+  return null;
+}
+
+module.exports = {
+  platform: "TelegramMusicLyric",
+  appVersion: "{{MF_APP_VERSION}}",
+  version: "0.1.0",
+  author: "TelegramMusic",
+  cacheControl: "no-cache",
+  srcUrl: "{{WORKER_ORIGIN}}/lyric-plugin.js",
+  primaryKey: "id",
+  supportedSearchType: ["music"],
+
+  async search(keyword, page, type) {
+    if (type && type !== "music") return { isEnd: true, data: [] };
+    if (page && page > 1) return { isEnd: true, data: [] };
+
+    const kw = String(keyword || "").trim();
+    if (!kw) return { isEnd: true, data: [] };
+
+    const parsed = parseKeyword(kw);
+    const list = [];
+
+    // 1) 优先查 Worker 中已有歌曲，方便直接播放原 Telegram 音频
+    try {
+      const wRes = await axios.get(WORKER_BASE_URL + "/search", {
+        params: { keyword: kw },
+        timeout: 4000,
+      });
+      const wData = (wRes.data && wRes.data.data) || [];
+      for (const item of wData.slice(0, 10)) {
+        list.push({
+          id: String(item.id),
+          platform: "TelegramMusicLyric",
+          title: item.title || item.name || "",
+          artist: item.artist || "Unknown",
+          album: item.album || "",
+          duration: Number(item.duration) || 0,
+          artwork: "",
+          _source: "telegram",
+        });
+      }
+    } catch (e) {}
+
+    // 2) Worker 没有结果，用网易云搜索兜底，作为独立歌词测试曲目
+    if (list.length === 0) {
+      try {
+        const songs = await searchNetEaseSongs(kw);
+        for (const s of songs.slice(0, 10)) {
+          const artistsText = (s.artists || [])
+            .map((a) => a.name)
+            .filter(Boolean)
+            .join(" / ");
+          list.push({
+            id: "ne_" + s.id,
+            platform: "TelegramMusicLyric",
+            title: s.name,
+            artist: artistsText || parsed.artist || "Unknown",
+            album: (s.album && s.album.name) || "",
+            duration: Math.round((s.duration || 0) / 1000),
+            artwork: (s.album && s.album.picUrl) || "",
+            _source: "netease",
+            _neId: s.id,
+          });
+        }
+      } catch (e) {}
+    }
+
+    // 3) 仍未找到，返回虚拟曲目，仍然可以触发歌词查询
+    if (list.length === 0) {
+      list.push({
+        id: "virtual_" + Date.now(),
+        platform: "TelegramMusicLyric",
+        title: parsed.title || kw,
+        artist: parsed.artist || "Unknown",
+        album: "",
+        duration: 0,
+        artwork: "",
+        _source: "virtual",
+      });
+    }
+
+    return { isEnd: true, data: list };
+  },
+
+  async getMediaSource(musicItem) {
+    if (musicItem._source === "telegram") {
+      return {
+        url: WORKER_BASE_URL + "/play?id=" + encodeURIComponent(musicItem.id),
+      };
+    }
+    if (musicItem._source === "netease" && musicItem._neId) {
+      return {
+        url:
+          "https://music.163.com/song/media/outer/url?id=" +
+          musicItem._neId +
+          ".mp3",
+      };
+    }
+    // 虚拟曲目返回一个空 WAV，保证 MusicFree 播放器可以触发 getLyric
+    return {
+      url:
+        "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA",
+    };
+  },
+
+  async getLyric(musicItem) {
+    // 1) 网易云优先
+    try {
+      const ne = await queryNetEase(musicItem);
+      if (ne && ne.rawLrc) {
+        const result = { rawLrc: ne.rawLrc };
+        if (ne.translatedLrc) result.translatedLrc = ne.translatedLrc;
+        return result;
+      }
+    } catch (e) {}
+
+    // 2) LrcLib 兜底
+    try {
+      const lr = await queryLrcLib(musicItem);
+      if (lr && lr.rawLrc) {
+        return { rawLrc: lr.rawLrc };
+      }
+    } catch (e) {}
+
+    return { rawLrc: "" };
+  },
+};
